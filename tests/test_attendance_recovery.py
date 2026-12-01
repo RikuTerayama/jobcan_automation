@@ -18,6 +18,7 @@ def workbook():
 
 def test_row_failure_preserves_confirmed_start_and_stops_next_date(monkeypatch):
     page = Mock()
+    page.url = 'https://ssl.jobcan.jp/employee/adit/modify'
     page.goto.return_value = SimpleNamespace(status=200)
     submit = Mock(side_effect=['registered', jobcan_attendance.AttendanceInputError('未確認')])
     monkeypatch.setattr(jobcan_attendance, 'punch_once', submit)
@@ -34,14 +35,29 @@ def test_row_failure_preserves_confirmed_start_and_stops_next_date(monkeypatch):
 
 def test_confirmed_rows_include_existing_times_and_overnight(monkeypatch):
     page = Mock()
+    page.url = 'https://ssl.jobcan.jp/employee/adit/modify'
     page.goto.return_value = SimpleNamespace(status=200)
     submit = Mock(side_effect=['existing', 'registered', 'registered', 'registered'])
     monkeypatch.setattr(jobcan_attendance, 'punch_once', submit)
     job = {'status':'running', 'start_time':time.time()}
     assert automation.perform_actual_data_input(page, workbook(), 2, False, 'test', {'test':job}) == 2
     assert [c.args[1] for c in submit.call_args_list] == ['0900', '1800', '2200', '2600']
+    assert [c.kwargs['punch_kind'] for c in submit.call_args_list] == ['出勤', '退勤', '出勤', '退勤']
     assert all(row['status'] == 'confirmed' for row in job['row_results'])
     assert all(c.kwargs['wait_until'] == 'domcontentloaded' for c in page.goto.call_args_list)
+
+
+def test_navigation_failure_reports_stage_without_raw_exception(monkeypatch):
+    page = Mock()
+    page.goto.side_effect = RuntimeError('sensitive call log')
+    submit = Mock()
+    monkeypatch.setattr(jobcan_attendance, 'punch_once', submit)
+    job = {'status': 'running', 'start_time': time.time()}
+    with pytest.raises(jobcan_attendance.AttendanceInputError, match='打刻修正画面の読み込み（送信前）') as error:
+        automation.perform_actual_data_input(page, workbook(), 2, False, 'test', {'test': job})
+    assert 'sensitive' not in str(error.value)
+    assert 'sensitive' not in str(job.get('logs', []))
+    submit.assert_not_called()
 
 
 def test_timeout_stops_before_any_mutation(monkeypatch):

@@ -697,7 +697,7 @@ def return_to_attendance_safely(page, job_id, jobs):
 
 def perform_actual_data_input(page, data_source, total_data, pandas_available, job_id, jobs, job_timeout_sec=0):
     """Process each day once and count only confirmed, complete rows."""
-    from lib.jobcan_attendance import AttendanceInputError, punch_once
+    from lib.jobcan_attendance import AttendanceInputError, punch_once, wait_for_correction_controls
 
     job = jobs[job_id]
     job['row_results'] = []
@@ -727,25 +727,33 @@ def perform_actual_data_input(page, data_source, total_data, pandas_available, j
         job['row_results'].append(result)
         update_progress(job_id, 6, f'勤怠入力 {index}/{total_data}：{date_str}', jobs, index - 1, total_data)
         add_job_log(job_id, f'入力開始 {index}/{total_data}: {date_str}', jobs)
+        stage = 'Excel時刻の変換'
         try:
             start = convert_time_to_4digit(start_value)
             end = adjust_overnight_end_time(start, convert_time_to_4digit(end_value))
             url = f'https://ssl.jobcan.jp/employee/adit/modify?year={year}&month={month}&day={day}'
+            stage = '打刻修正画面の読み込み（送信前）'
             response = page.goto(url, wait_until='domcontentloaded', timeout=30000)
             if response is not None and response.status >= 400:
                 raise AttendanceInputError(f'打刻修正画面がHTTP {response.status}を返しました。')
-            page.get_by_role('button', name='打刻', exact=True).wait_for(state='visible', timeout=10000)
+            stage = '打刻修正画面の操作ボタン確認（送信前）'
+            wait_for_correction_controls(page)
+            add_job_log(job_id, '打刻修正画面を確認しました（新規打刻・従来の打刻に対応）', jobs)
             for label, value in (('start', start), ('end', end)):
                 check_active()
+                stage = f'{"開始" if label == "start" else "終了"}時刻の入力・登録確認'
                 job['step_name'] = f'{date_str}：{"開始" if label == "start" else "終了"}時刻を確認中'
-                result[label] = punch_once(page, value, check_active)
+                result[label] = punch_once(page, value, check_active, punch_kind='出勤' if label == 'start' else '退勤')
                 add_job_log(job_id, f'{date_str} {value[:2]}:{value[2:]}：{"登録済み" if result[label] == "existing" else "登録確認済み"}', jobs)
             result['status'] = 'confirmed'
             job['confirmed_rows'] += 1
             update_progress(job_id, 6, f'登録確認済み {job["confirmed_rows"]}/{total_data}件', jobs, job['confirmed_rows'], total_data)
         except Exception as exc:
             result['status'] = 'needs_review'
-            reason = str(exc) if isinstance(exc, AttendanceInputError) else '画面の読み込みまたは入力確認に失敗しました。'
+            reason = str(exc) if isinstance(exc, AttendanceInputError) else f'{stage}に失敗しました。'
+            # Never expose raw Playwright errors: call logs may contain form data.
+            error_type = 'timeout' if type(exc).__name__ == 'TimeoutError' else 'operation_failed'
+            add_job_log(job_id, f'停止箇所: {stage} / {error_type}', jobs)
             message = f'{date_str}で停止。確認済み {job["confirmed_rows"]}/{total_data}件。{reason} 登録内容をJobcanで確認してください。'
             job['login_message'] = message
             add_job_log(job_id, message, jobs)
